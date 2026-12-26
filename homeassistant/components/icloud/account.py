@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+from functools import partial
 import logging
 import operator
 import threading
@@ -22,7 +23,7 @@ from pyicloud.exceptions import (
     PyiCloudServiceUnavailable,
 )
 from pyicloud.services.find_my import AppleDevice
-from requests import HTTPError
+from requests import HTTPError, RequestException
 
 from homeassistant.components.zone import async_active_zone
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
@@ -32,7 +33,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceEntryType
 from homeassistant.helpers.dispatcher import dispatcher_send
-from homeassistant.helpers.event import track_point_in_utc_time
+from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.storage import Store
 from homeassistant.util import slugify
 from homeassistant.util.async_ import run_callback_threadsafe
@@ -93,6 +94,9 @@ if TYPE_CHECKING:
         IcloudStorageCoordinator,
     )
     from .media_source import PhotoCache
+
+# Find My can expire during the default 30-minute gap between location polls.
+FIND_MY_KEEP_ALIVE_INTERVAL = timedelta(minutes=5)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -263,6 +267,7 @@ class IcloudAccount:
         self._recovery_lock = threading.Lock()
         self._config_entry = config_entry
 
+        self._closed = False
         self._unsub_fetch: CALLBACK_TYPE | None = None
         self.listeners: list[CALLBACK_TYPE] = []
 
@@ -849,36 +854,93 @@ class IcloudAccount:
             self._max_interval,
         )
 
-    def cancel_fetch(self) -> None:
-        """Cancel the scheduled fetch timer."""
+    @callback
+    def async_close(self) -> None:
+        """Cancel the timer, including when setup fails or a poll is in flight."""
+        self._closed = True
         if self._unsub_fetch is not None:
             self._unsub_fetch()
             self._unsub_fetch = None
 
     def _schedule_next_fetch(self) -> None:
-        self.cancel_fetch()
-        if not self._config_entry.pref_disable_polling:
-            self._unsub_fetch = track_point_in_utc_time(
-                self.hass,
-                self.keep_alive,
-                utcnow() + timedelta(minutes=self._fetch_interval),
+        run_callback_threadsafe(
+            self.hass.loop,
+            self._async_schedule_fetch,
+            utcnow() + timedelta(minutes=self._fetch_interval),
+        ).result()
+
+    @callback
+    def _async_schedule_fetch(
+        self, deadline: datetime, *, allow_refresh: bool = True
+    ) -> None:
+        """Use one timer for the next location poll and any idle refreshes."""
+        if self._unsub_fetch is not None:
+            self._unsub_fetch()
+            self._unsub_fetch = None
+        if self._closed or self._config_entry.pref_disable_polling:
+            return
+
+        refresh_at = utcnow() + FIND_MY_KEEP_ALIVE_INTERVAL
+        if allow_refresh and self.api is not None and refresh_at < deadline:
+            self._unsub_fetch = async_track_point_in_utc_time(
+                self.hass, partial(self._async_refresh_session, deadline), refresh_at
+            )
+        else:
+            self._unsub_fetch = async_track_point_in_utc_time(
+                self.hass, self.keep_alive, deadline
             )
 
-    def _reauth_pending(self) -> bool:
-        """Return whether the user is already being asked to log in again.
+    async def _async_refresh_session(self, deadline: datetime, _now: datetime) -> None:
+        """Keep Find My active without advancing the next location request."""
+        if self._closed or self._config_entry.pref_disable_polling:
+            return
+        if utcnow() >= deadline:
+            await self.hass.async_add_executor_job(self.keep_alive)
+            return
 
-        This runs in the executor, so the flow list has to be read on the
-        event loop like the rest of the shared state here.
-        """
+        timer = self._unsub_fetch
+        api = self.api
+        refreshed = False
+        try:
+            if (
+                api is not None
+                and not self.requires_verification_code
+                and not api.requires_2fa
+                and api.session.cookies.get("X-APPLE-WEBAUTH-TOKEN")
+                and not self._async_reauth_pending()
+            ):
+                await self.hass.async_add_executor_job(self._refresh_find_my, api)
+                refreshed = True
+        except (PyiCloudException, RequestException, OSError) as err:
+            if self.api is api and not self._closed:
+                if _is_auth_failure(err) or isinstance(
+                    err, PyiCloudAcceptTermsException
+                ):
+                    self._ask_to_authenticate(err)
+                else:
+                    _LOGGER.debug("Could not keep Find My active: %s", err)
+        finally:
+            # Leave a manual update or unload alone. After an outage, wait for
+            # the original poll instead of repeatedly attempting a refresh.
+            if self._unsub_fetch is timer:
+                self._async_schedule_fetch(deadline, allow_refresh=refreshed)
+
+    @staticmethod
+    def _refresh_find_my(api: PyiCloudService) -> None:
+        """Refresh the session without requesting a new GPS fix."""
+        api.devices.refresh(locate=False)
+
+    @callback
+    def _async_reauth_pending(self) -> bool:
+        """Return whether the user is already being asked to log in again."""
+        return any(
+            self._config_entry.async_get_active_flows(self.hass, {SOURCE_REAUTH})
+        )
+
+    def _reauth_pending(self) -> bool:
+        """Read reauthentication flows on the event loop from the executor."""
         return run_callback_threadsafe(
-            self.hass.loop,
-            lambda: bool(
-                any(
-                    self._config_entry.async_get_active_flows(
-                        self.hass, {SOURCE_REAUTH}
-                    )
-                )
-            ),
+            self.hass.loop, self._async_reauth_pending
         ).result()
 
     def _poll_devices(self) -> None:

@@ -64,6 +64,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: IcloudConfigEntry) -> No
     )
 
     entry.runtime_data = account
+    entry.async_on_unload(account.async_close)
 
     await hass.async_add_executor_job(account.setup)
 
@@ -106,4 +107,3 @@ async def async_unload_entry(hass: HomeAssistant, entry: IcloudConfigEntry) -> N
     for unsub in account.listeners:
         unsub()
     account.listeners.clear()
-    await hass.async_add_executor_job(account.cancel_fetch)
