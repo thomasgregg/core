@@ -563,9 +563,7 @@ class IcloudFlowHandler(ConfigFlow, domain=DOMAIN):
         if self._forced_2fa:
             self._use_existing_code_route()
 
-        # If the API is not None, it means the existing entry was successfully authenticated before,
-        # so we can proceed to the reauth_confirm step to trigger 2FA challenge.
-        return await self.async_step_reauth_confirm()
+        return await self._validate_and_create_entry(None, "reauth_confirm")
 
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
@@ -575,6 +573,12 @@ class IcloudFlowHandler(ConfigFlow, domain=DOMAIN):
         Update password for a config entry that can't authenticate (if changed)
         and trigger 2FA challenge if needed.
         """
+        if user_input is None:
+            return self._show_setup_form(step_id="reauth_confirm")
+        if not user_input[CONF_PASSWORD]:
+            return self._show_setup_form(
+                errors={CONF_PASSWORD: "invalid_auth"}, step_id="reauth_confirm"
+            )
         return await self._validate_and_create_entry(user_input, "reauth_confirm")
 
     async def async_step_trusted_device(
@@ -672,9 +676,11 @@ class IcloudFlowHandler(ConfigFlow, domain=DOMAIN):
         try:
             if self._requires_2fa:
                 if self._code_from_apple_device:
-                    await self.hass.async_add_executor_job(
-                        self.api.use_existing_trusted_device_code
-                    )
+                    # Switching routes discards the active device challenge.
+                    if self.api.two_factor_delivery_method != "trusted_device":
+                        await self.hass.async_add_executor_job(
+                            self.api.use_existing_trusted_device_code
+                        )
                 elif self.api.two_factor_delivery_method != "sms":
                     errors["base"] = "sms_code_not_requested"
                     return await self._show_verification_code_form(errors)
